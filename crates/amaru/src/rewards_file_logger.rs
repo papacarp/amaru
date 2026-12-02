@@ -15,10 +15,10 @@ use tracing_subscriber::{
 };
 use serde::Serialize;
 
-/// Real rewards CSVs are ~75MB. Never truncate a finished file because a later
-/// event carried a different epoch tag (that is how epoch 647 was overwritten
-/// and 648 left as a 6-byte ``0,0,0`` stub).
-const MIN_KEEP_FILE_BYTES: u64 = 1_000_000;
+/// If a rewards CSV already exists when we start writing an epoch, rename it
+/// aside and create a fresh file. Appending caused 650/651 to be concatenated
+/// on every recompute; in-place truncate previously wiped a finished 647 when
+/// a later event carried the wrong epoch tag. An archive keeps the old copy.
 
 /// File logger that captures rewards breakdown events and writes to CSV files
 /// Format: stake_credential_hex,leader_reward,stake_reward\n
@@ -120,17 +120,13 @@ impl RewardsFileLogger {
         if let Some(parent) = file_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let existing = std::fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
-        // Only truncate stubs / empty files. A completed CSV must not be wiped
-        // if a later summary/breakdown names a different epoch.
-        let truncate = existing < MIN_KEEP_FILE_BYTES;
+        archive_existing_file(&file_path)?;
         let file = OpenOptions::new()
             .create(true)
             .write(true)
-            .append(!truncate)
-            .truncate(truncate)
+            .truncate(true)
             .open(file_path)?;
-        
+
         // Use a large buffer (1MB) to minimize disk writes for ~1.3M entries
         // Each line is approximately: 56 chars (hex) + 20 (leader) + 20 (stake) + 2 (commas/newline) = ~98 bytes
         // 1MB buffer can hold ~10,000 lines before flushing
@@ -199,6 +195,25 @@ impl RewardsFileLogger {
         }
         Ok(())
     }
+}
+
+fn archive_existing_file(path: &Path) -> std::io::Result<()> {
+    let existing = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if existing == 0 {
+        return Ok(());
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("rewards.csv");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let archived = path.with_file_name(format!("{name}.archived-{ts}"));
+    std::fs::rename(path, archived)?;
+    Ok(())
 }
 
 impl<S: Subscriber> Layer<S> for RewardsFileLogger {
